@@ -5,40 +5,15 @@
 #include "common-fastdiv.cuh"
 #include "common-math.cuh"
 #include "mmvq.cuh"
+#include "mmvq-config.cuh"
 #include "convert.cuh"
 #include "quantize.cuh"
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
-#include <algorithm>
 #include <cstdint>
 #include <type_traits>
-
-// only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
-// has little exposed latency left to hide and the extra requests cost more than they save.
-// For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
-#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-// returns true only for those quants that benefit from prefetch and false otherwise
-static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q4_0:
-        case GGML_TYPE_Q5_0:
-        case GGML_TYPE_Q8_0:
-        case GGML_TYPE_MXFP4:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_Q4_K:
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_Q6_K:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ4_NL:
-        case GGML_TYPE_IQ4_XS:
-            return true;
-        default:
-            return false;
-    }
-}
-#endif
 
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs);
 
@@ -100,84 +75,6 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_IQ4_XS:  return VDR_IQ4_XS_Q8_1_MMVQ;
         default:                return 1;
     }
-}
-
-enum mmvq_parameter_table_id {
-    MMVQ_PARAMETERS_GENERIC = 0,
-    MMVQ_PARAMETERS_PASCAL_DP4A,
-    MMVQ_PARAMETERS_TURING,
-    MMVQ_PARAMETERS_GCN,
-    MMVQ_PARAMETERS_RDNA1,
-    MMVQ_PARAMETERS_RDNA2,
-    MMVQ_PARAMETERS_RDNA3_0,
-    MMVQ_PARAMETERS_RDNA3_5, // RDNA3.5 and RDNA4_M: default parameters
-    MMVQ_PARAMETERS_RDNA4,
-    MMVQ_PARAMETERS_GB10,
-    MMVQ_PARAMETERS_ORIN
-};
-
-static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
-#if defined(GGML_USE_HIP)
-#if defined(RDNA4)
-    return MMVQ_PARAMETERS_RDNA4;
-#elif defined(RDNA3_0)
-    return MMVQ_PARAMETERS_RDNA3_0;
-#elif defined(RDNA1)
-    return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2) || defined(__gfx10_3_generic__)
-    return MMVQ_PARAMETERS_RDNA2;
-#elif defined(RDNA3_5) || defined(RDNA4_M)
-    return MMVQ_PARAMETERS_RDNA3_5;
-#elif defined(GCN) || defined(CDNA) || defined(__GFX8__) || defined(__GFX9__)
-    return MMVQ_PARAMETERS_GCN;
-#else
-    return MMVQ_PARAMETERS_RDNA1;
-#endif
-#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
-    return MMVQ_PARAMETERS_TURING;
-#elif __CUDA_ARCH__ == GGML_CUDA_CC_GB10
-    return MMVQ_PARAMETERS_GB10;
-#elif __CUDA_ARCH__ == GGML_CUDA_CC_ORIN
-    return MMVQ_PARAMETERS_ORIN;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
-    return MMVQ_PARAMETERS_PASCAL_DP4A;
-#else
-    return MMVQ_PARAMETERS_GENERIC;
-#endif
-}
-
-static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
-    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-        return MMVQ_PARAMETERS_RDNA4;
-    }
-    if (GGML_CUDA_CC_IS_RDNA3_0(cc)) {
-        return MMVQ_PARAMETERS_RDNA3_0;
-    }
-    if (GGML_CUDA_CC_IS_RDNA1(cc)) {
-        return MMVQ_PARAMETERS_RDNA1;
-    }
-    if (GGML_CUDA_CC_IS_RDNA2(cc)) {
-        return MMVQ_PARAMETERS_RDNA2;
-    }
-    if (GGML_CUDA_CC_IS_RDNA3_5(cc) || GGML_CUDA_CC_IS_RDNA4_M(cc)) {
-        return MMVQ_PARAMETERS_RDNA3_5;
-    }
-    if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_CDNA(cc)) {
-        return MMVQ_PARAMETERS_GCN;
-    }
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE) {
-        return MMVQ_PARAMETERS_TURING;
-    }
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
-        return MMVQ_PARAMETERS_GB10;
-    }
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN) {
-        return MMVQ_PARAMETERS_ORIN;
-    }
-    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
-        return MMVQ_PARAMETERS_PASCAL_DP4A;
-    }
-    return MMVQ_PARAMETERS_GENERIC;
 }
 
 // Per-architecture maximum batch size for which MMVQ should be used for MUL_MAT_ID.
@@ -523,254 +420,6 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
 #endif
 }
 
-static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
-        // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
-        if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
-            return 2;
-        }
-        switch (ncols_dst) {
-            case 1:
-            case 2:
-            case 3:
-            case 4:
-                return 4;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    } else if (table_id == MMVQ_PARAMETERS_GCN) {
-        switch (ncols_dst) {
-            case 1:
-                return 2;
-            case 2:
-            case 3:
-                return type == GGML_TYPE_Q3_K ? 1 : 2;
-            case 4:
-                return type == GGML_TYPE_Q6_K? 1 : 2;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-            default:
-                return 1;
-        }
-    }
-    if (table_id == MMVQ_PARAMETERS_RDNA4) {
-        // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
-        // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
-        // pressure and lookup table contention at higher thread counts.
-        if (ncols_dst == 1) {
-            switch (type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                case GGML_TYPE_IQ4_NL:
-                case GGML_TYPE_IQ4_XS:
-                    return 8;
-                default:
-                    return 1;
-            }
-        }
-        return 1;
-    }
-    if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
-        // RDNA3 (W7900): stricter whitelist than RDNA4.
-        // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
-        if (ncols_dst == 1) {
-            switch (type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                    return 8;
-                case GGML_TYPE_Q6_K:
-                    return 2;
-                case GGML_TYPE_IQ4_NL:
-                    return 8;
-                default:
-                    return 1;
-            }
-        }
-        return 1;
-    }
-    if (table_id == MMVQ_PARAMETERS_RDNA1) {
-        switch (ncols_dst) {
-            case 1:
-                return 1;
-            case 2:
-            case 3:
-            case 4:
-                return 4;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    }
-    if (table_id == MMVQ_PARAMETERS_TURING) {
-        if (ncols_dst == 1) {
-            switch (type) {
-                case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q3_K:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                case GGML_TYPE_TQ1_0:
-                    return 2;
-                default:
-                    return 4;
-            }
-        }
-        switch (ncols_dst) {
-            case 2:
-            case 3:
-            case 4:
-                return 4;
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    }
-    if (table_id == MMVQ_PARAMETERS_GB10) {
-        const int generic = calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
-        // Only worth the wider block when it actually retires the K loop in half the trips (Observation)
-        if (ncols_dst == 1 && !small_k && halve_iters) {
-            switch (type) {
-                case GGML_TYPE_Q4_0:
-                case GGML_TYPE_Q4_1:
-                case GGML_TYPE_Q5_0:
-                case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
-                case GGML_TYPE_Q4_K:
-                case GGML_TYPE_Q5_K:
-                case GGML_TYPE_Q6_K:
-                case GGML_TYPE_IQ4_NL:
-                    return 2 * generic;
-                default:
-                    break;
-            }
-        }
-        return generic;
-    }
-    if (table_id == MMVQ_PARAMETERS_ORIN) {
-        return calc_nwarps(type, ncols_dst, MMVQ_PARAMETERS_GENERIC);
-    }
-    return 1;
-}
-
-// Low bit types load few weight bytes per thread, a second row per block shares the q8_1 loads and adds memory parallelism.
-static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q1_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:
-            return true;
-        default:
-            return false;
-    }
-}
-
-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
-    if (table_id == MMVQ_PARAMETERS_RDNA2) {
-        switch (ncols_dst) { // tuned on Radeon RX 6600M (gfx1032)
-            case 2:
-            case 3:
-            case 4:
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    }
-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
-        switch (ncols_dst) {
-            case 1:
-                if (small_k) {
-                    return nwarps;
-                }
-                if (table_id == MMVQ_PARAMETERS_GB10) {
-                    return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
-                }
-                if (table_id == MMVQ_PARAMETERS_TURING && (type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0)) {
-                    return 4;
-                }
-                return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
-            case 2:
-            case 3:
-            case 4:
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    }
-    if (table_id == MMVQ_PARAMETERS_ORIN) {
-        switch (ncols_dst) {
-            case 1:
-                if (small_k) {
-                    return nwarps;
-                }
-                // One row per warp (more rows per block, more loads in flight) for these types, measured on Jetson Orin Nano.
-                // Other types are faster in isolated mat-vec too, but gained at most 2 % end to end.
-                switch (type) {
-                    case GGML_TYPE_Q4_0:
-                    case GGML_TYPE_Q4_1:
-                    case GGML_TYPE_Q5_0:
-                    case GGML_TYPE_Q5_1:
-                    case GGML_TYPE_Q8_0:
-                    case GGML_TYPE_Q4_K:
-                    case GGML_TYPE_Q5_K:
-                    case GGML_TYPE_Q6_K:
-                    case GGML_TYPE_IQ4_NL:
-                        return nwarps;
-                    default:
-                        break;
-                }
-                return mmvq_two_rows_ncols1(type) ? 2 : 1;
-            case 2:
-            case 3:
-            case 4:
-            case 5:
-            case 6:
-            case 7:
-            case 8:
-                return 2;
-            default:
-                return 1;
-        }
-    }
-    return 1;
-}
-
 // The weights and outputs of MUL_MATs on one src1; matrix m owns the row blocks [m > 0 ? block_end[m - 1] : 0, block_end[m]).
 struct mmvq_group_args {
     const void * x[MMVQ_MAX_GROUP_SIZE];
@@ -788,8 +437,8 @@ static __device__ __forceinline__ const mmvq_group_args & mmvq_group(const mmvq_
 
 // The type of dst is a runtime value: as a template parameter it would double the number of compiled kernels.
 // For a group launch, group holds the mmvq_group_args (one weight type, 2D src1, F32 dst, no fusion, ids, channels or samples), otherwise it is empty.
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, typename... group_t>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+template <ggml_type type, int ncols_dst, bool has_fusion, int variant, typename... group_t>
+__launch_bounds__(ggml_cuda_mmvq_get_config(type, ncols_dst, variant).nwarps*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, void * dst_ptr,
         const ggml_type type_dst, const uint32_t ncols_x, uint32_t nrows_dst, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -797,6 +446,12 @@ static __global__ void mul_mat_vec_q(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const uint32_t ids_stride, group_t... group) {
+    constexpr ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, variant);
+    if constexpr (config.type == GGML_TYPE_COUNT) {
+        NO_DEVICE_CODE;
+        return;
+    }
+
     constexpr bool is_group = sizeof...(group_t) > 0;
     static_assert(sizeof...(group_t) <= 1 && !(is_group && has_fusion), "MMVQ groups take one mmvq_group_args and no fusion");
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < GGML_CUDA_CC_VOLTA || __CUDA_ARCH__ == GGML_CUDA_CC_GB10)
@@ -815,9 +470,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
-    constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    constexpr int rows_per_cuda_block = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    constexpr int nwarps = config.nwarps;
+    constexpr int rows_per_cuda_block = config.rows_per_block;
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -992,9 +646,8 @@ static __global__ void mul_mat_vec_q(
 
 #if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
         // start the next iterations' weight loads early
-        if constexpr (mmvq_should_prefetch(type)) {
-            // loop iterations, not blocks; q3_K and q6_K keep the distance in blocks they had with vdr 1
-            constexpr int pf_dist = type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q6_K ? 1 : 2;
+        constexpr int pf_dist = ggml_cuda_mmvq_prefetch_dist_gb10(type);
+        if constexpr (pf_dist > 0) {
             const int kbx_pf = kbx + pf_dist*blocks_per_iter;
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
@@ -1017,7 +670,7 @@ static __global__ void mul_mat_vec_q(
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
                     vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
-                if constexpr (has_fusion && !small_k) {
+                if constexpr (has_fusion && !config.small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
                             vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
@@ -1028,7 +681,7 @@ static __global__ void mul_mat_vec_q(
     }
 
     // With several rows per block (small_k), it is faster to read the gate weights in a separate loop
-    if constexpr (has_fusion && small_k) {
+    if constexpr (has_fusion && config.small_k) {
         if (use_gate) {
             for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
                 const int kby = kbx * (qk/QK8_1);
@@ -1368,77 +1021,58 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
-// The small_k and halve_iters flags of the ncols_dst == 1 kernel, halve_iters not yet masked by can_halve_iters.
 template <ggml_type type>
-static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_parameter_table_id table_id, const int warp_size, const int ncols_x,
-        const bool has_ids) {
-    // How the K loop divides up at the baseline block width, both decisions below use these.
+static int mmvq_iters_1warp(const int ncols_x, const int warp_size) {
     constexpr int qk                    = ggml_cuda_type_traits<type>::qk;
     constexpr int qi                    = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr                   = get_vdr_mmvq(type);
     const int     blocks_per_row_x      = ncols_x / qk;
     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
+    return (blocks_per_row_x + blocks_per_iter_1warp - 1) / blocks_per_iter_1warp;
+}
 
-    const auto should_use_small_k = [&] {
-        // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
-        // Trigger when the full thread block covers all K blocks in a single loop iteration.
-        const int  nwarps = calc_nwarps(type, 1, table_id);
-        bool       use    = nwarps > 1 && blocks_per_row_x <= nwarps * blocks_per_iter_1warp;
+struct mmvq_args {
+    const void * vx; const void * vy; const int32_t * ids; ggml_cuda_mm_fusion_args_device fusion;
+    void * dst; ggml_type type_dst;
+    int ncols_x; int nrows_x; int nrows_dst; uint3 nchannels_y_fd;
+    int stride_row_x; int stride_col_y; int stride_col_dst;
+    uint3 channel_ratio_fd; int stride_channel_x; int stride_channel_y; int stride_channel_dst;
+    uint3 sample_ratio_fd;  int stride_sample_x;  int stride_sample_y;  int stride_sample_dst;
+    int ids_stride; int nchannels_dst; int nsamples_dst; bool shared_expert;
+    int cc; int warp_size;
+};
 
-        constexpr std::array<ggml_type, 2> iq_slow_turing = {
-            GGML_TYPE_IQ3_XXS,
-            GGML_TYPE_IQ3_S,
-        };
-        constexpr std::array<ggml_type, 8> iq_slow_other = {
-            GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
-            GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,   GGML_TYPE_IQ4_XS,
-        };
-        constexpr std::array<ggml_type, 3> slow_pascal = {
-            GGML_TYPE_IQ3_S,
-            GGML_TYPE_Q2_K,
-            GGML_TYPE_Q3_K,
-        };
+template <ggml_type type, int ncols_dst, bool has_fusion, int variant>
+static void mul_mat_vec_q_launch(const mmvq_args & args, cudaStream_t stream) {
+    if constexpr (ggml_cuda_mmvq_has_config(type, ncols_dst, variant)) {
+        const ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, variant, args.cc);
+        GGML_ASSERT(config.type != GGML_TYPE_COUNT);
 
-        const bool is_nvidia_turing_plus  = GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_TURING;
-        const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+        const dim3 block_dims(args.warp_size, config.nwarps);
+        const dim3 block_nums((int64_t(args.nrows_x) + config.rows_per_block - 1) / config.rows_per_block,
+            args.nchannels_dst + args.shared_expert, args.nsamples_dst);
+        const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
 
-        if (is_nvidia_turing_plus) {
-            if (std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
-                use = false;
-            }
-        } else if (std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end() ||
-                (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
-                GGML_CUDA_CC_IS_RDNA(cc)) {
-            use = false;
-        }
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, ncols_dst, has_fusion, variant>, launch_params,
+            args.vx, args.vy, args.ids, args.fusion, args.dst, args.type_dst, args.ncols_x, args.nrows_dst,
+            args.nchannels_y_fd, args.stride_row_x, args.stride_col_y, args.stride_col_dst,
+            args.channel_ratio_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+            args.sample_ratio_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst, args.ids_stride);
+    } else {
+        GGML_ABORT("unsupported MMVQ config: type=%d ncols_dst=%d variant=%d", type, ncols_dst, variant);
+    }
+}
 
-        return use;
-    };
-
-    // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
-    const auto should_halve_iters = [&] {
-        if (table_id != MMVQ_PARAMETERS_GB10) {
-            return false;
-        }
-
-        // Expert rows are gathered per token, so a wider block adds reduction work without reuse.
-        if (has_ids) {
-            return false;
-        }
-
-        const int blocks_per_iter = calc_nwarps(type, 1, table_id) * blocks_per_iter_1warp;
-        const int iters           = (blocks_per_row_x + blocks_per_iter - 1) /  blocks_per_iter;
-        const int iters_wide      = (blocks_per_row_x + blocks_per_iter * 2 - 1) / (blocks_per_iter * 2);
-
-        // An odd trip count leaves half the wider block idle for its last iteration, that tail is
-        // only affordable once the loop is long enough to dilute it to an eighth of the work (observation).
-        const int idle = iters_wide * 2 - iters;
-
-        return idle * 8 <= iters_wide * 2;
-    };
-
-    const bool small_k = should_use_small_k();
-    return {small_k, !small_k && should_halve_iters()};
+template <ggml_type type, int ncols_dst, bool has_fusion>
+static void mul_mat_vec_q_switch_variant(const mmvq_args & args, const int variant, cudaStream_t stream) {
+    static_assert(MMVQ_NUM_VARIANTS == 4, "add a case for each variant");
+    switch (variant) {
+        case 0: mul_mat_vec_q_launch<type, ncols_dst, has_fusion, 0>(args, stream); break;
+        case 1: mul_mat_vec_q_launch<type, ncols_dst, has_fusion, 1>(args, stream); break;
+        case 2: mul_mat_vec_q_launch<type, ncols_dst, has_fusion, 2>(args, stream); break;
+        case 3: mul_mat_vec_q_launch<type, ncols_dst, has_fusion, 3>(args, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
 }
 
 template <ggml_type type>
@@ -1458,10 +1092,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
     const uint3 sample_ratio_fd  = init_fastdiv_values(nsamples_dst  / nsamples_x);
 
-    const int device = ggml_cuda_get_device();
-    const int                     cc        = ggml_cuda_info().devices[device].cc;
+    const int device    = ggml_cuda_get_device();
+    const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
 
     const bool has_ids = ids != nullptr;
 
@@ -1478,56 +1111,33 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_fusion = mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    // Avoid compiling a second GB10 kernel for types whose block width does not change.
-    static constexpr bool can_halve_iters =
-        calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10, false, true) != calc_nwarps(type, 1, MMVQ_PARAMETERS_GB10);
-    const auto flags = ncols_dst == 1 ? mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, has_ids) : std::pair<bool, bool>{};
-    const bool small_k     = flags.first;
-    const bool halve_iters = can_halve_iters && flags.second;
-
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb    = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    const int  variant       = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), has_ids);
     const bool shared_expert = ncols_dst == 1 && fusion.shared_up != nullptr;
-    const dim3 block_nums((int64_t(nrows_x) + rpb - 1) / rpb, nchannels_dst + shared_expert, nsamples_dst);
-    const dim3 block_dims(warp_size, nwarps);
-    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
 
-    const auto launch = [&](auto kernel) {
-        ggml_cuda_kernel_launch(kernel, launch_params,
-            vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_dst, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+    const mmvq_args args = {
+        vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, nrows_dst, nchannels_y_fd,
+        stride_row_x, stride_col_y, stride_col_dst,
+        channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio_fd,  stride_sample_x,  stride_sample_y,  stride_sample_dst,
+        ids_stride, nchannels_dst, nsamples_dst, shared_expert, cc, warp_size,
     };
 
-    if (ncols_dst == 1) {
-        const auto launch_single = [&](auto fusion_tag) {
-            constexpr bool fused = decltype(fusion_tag)::value;
-            if (small_k) {
-                launch(mul_mat_vec_q<type, 1, fused, true>);
-            } else if (halve_iters) {
-                launch(mul_mat_vec_q<type, 1, fused, false, can_halve_iters>);
-            } else {
-                launch(mul_mat_vec_q<type, 1, fused>);
-            }
-        };
-        if (has_fusion) {
-            launch_single(std::true_type{});
-        } else {
-            launch_single(std::false_type{});
-        }
-        return;
-    }
-
     switch (ncols_dst) {
-        case 2: launch(mul_mat_vec_q<type, 2, false>); break;
-        case 3: launch(mul_mat_vec_q<type, 3, false>); break;
-        case 4: launch(mul_mat_vec_q<type, 4, false>); break;
-        case 5: launch(mul_mat_vec_q<type, 5, false>); break;
-        case 6: launch(mul_mat_vec_q<type, 6, false>); break;
-        case 7: launch(mul_mat_vec_q<type, 7, false>); break;
-        case 8: launch(mul_mat_vec_q<type, 8, false>); break;
-        default:
-            GGML_ABORT("fatal error");
+        case 1:
+            if (has_fusion) {
+                mul_mat_vec_q_switch_variant<type, 1, true >(args, variant, stream);
+            } else {
+                mul_mat_vec_q_switch_variant<type, 1, false>(args, variant, stream);
+            }
+            break;
+        case 2: mul_mat_vec_q_switch_variant<type, 2, false>(args, variant, stream); break;
+        case 3: mul_mat_vec_q_switch_variant<type, 3, false>(args, variant, stream); break;
+        case 4: mul_mat_vec_q_switch_variant<type, 4, false>(args, variant, stream); break;
+        case 5: mul_mat_vec_q_switch_variant<type, 5, false>(args, variant, stream); break;
+        case 6: mul_mat_vec_q_switch_variant<type, 6, false>(args, variant, stream); break;
+        case 7: mul_mat_vec_q_switch_variant<type, 7, false>(args, variant, stream); break;
+        case 8: mul_mat_vec_q_switch_variant<type, 8, false>(args, variant, stream); break;
+        default: GGML_ABORT("fatal error");
     }
 }
 
@@ -1711,26 +1321,43 @@ static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const gg
 // Grouped MMVQ is only used on NVIDIA GPUs, see ggml_cuda_mul_mat_vec_q_group_supported.
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
-template <ggml_type type, int c_ncols_dst, bool small_k = false>
+template <ggml_type type, int ncols_dst, int variant>
 static void mul_mat_vec_q_group_launch(
         mmvq_group_args args, const void * vy, const int ncols_x, const int stride_col_y,
-        const int warp_size, const mmvq_parameter_table_id table_id, cudaStream_t stream) {
-    const int nwarps = calc_nwarps(type, c_ncols_dst, table_id, small_k);
-    const int rpb    = calc_rows_per_block(type, c_ncols_dst, table_id, small_k, nwarps);
-    uint32_t nblocks = 0;
-    for (int m = 0; m < args.n; ++m) {
-        nblocks += (args.stride_col_dst[m] + rpb - 1) / rpb;
-        args.block_end[m] = nblocks;
-    }
+        const int cc, const int warp_size, cudaStream_t stream) {
+    if constexpr (ggml_cuda_mmvq_has_config(type, ncols_dst, variant)) {
+        const ggml_cuda_mmvq_config config = ggml_cuda_mmvq_get_config(type, ncols_dst, variant, cc);
+        GGML_ASSERT(config.type != GGML_TYPE_COUNT);
 
-    const dim3 block_nums(nblocks, 1, 1);
-    const dim3 block_dims(warp_size, nwarps);
-    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
-    // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
-    const uint3 one = init_fastdiv_values(1);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, false, mmvq_group_args>, launch_params,
-        nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
-        one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
+        uint32_t nblocks = 0;
+        for (int m = 0; m < args.n; ++m) {
+            nblocks += (args.stride_col_dst[m] + config.rows_per_block - 1) / config.rows_per_block;
+            args.block_end[m] = nblocks;
+        }
+
+        const dim3 block_nums(nblocks, 1, 1);
+        const dim3 block_dims(warp_size, config.nwarps);
+        const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
+        // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
+        const uint3 one = init_fastdiv_values(1);
+        ggml_cuda_kernel_launch(mul_mat_vec_q<type, ncols_dst, false, variant, mmvq_group_args>, launch_params,
+            nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
+            one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
+    } else {
+        GGML_ABORT("unsupported MMVQ config: type=%d ncols_dst=%d variant=%d", type, ncols_dst, variant);
+    }
+}
+
+template <ggml_type type, int ncols_dst>
+static void mul_mat_vec_q_group_switch_variant(
+        const mmvq_group_args & args, const void * vy, const int ncols_x, const int stride_col_y,
+        const int cc, const int warp_size, const int variant, cudaStream_t stream) {
+    // Only variants 0 and 1 (small_k) exist here; GB10 (variant 2) is excluded by ggml_cuda_mul_mat_vec_q_group_supported.
+    switch (variant) {
+        case 0: mul_mat_vec_q_group_launch<type, ncols_dst, 0>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream); break;
+        case 1: mul_mat_vec_q_group_launch<type, ncols_dst, 1>(args, vy, ncols_x, stride_col_y, cc, warp_size, stream); break;
+        default: GGML_ABORT("fatal error");
+    }
 }
 
 template <ggml_type type>
@@ -1739,24 +1366,17 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
         cudaStream_t stream) {
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
 
-    const int                     device    = ggml_cuda_get_device();
-    const int                     cc        = ggml_cuda_info().devices[device].cc;
-    const int                     warp_size = ggml_cuda_info().devices[device].warp_size;
-    const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
+    const int device    = ggml_cuda_get_device();
+    const int cc        = ggml_cuda_info().devices[device].cc;
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int variant   = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), /*has_ids =*/ false);
 
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {
-        case 1:
-            // small_k as each MUL_MAT alone gets it, so the outputs match the ungrouped launch; halve_iters needs the cc 12.1 table, which groups never get
-            if (mmvq_flags_ncols_dst_1<type>(cc, table_id, warp_size, ncols_x, /*has_ids =*/ false).first) {
-                mul_mat_vec_q_group_launch<type, 1, true>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            } else {
-                mul_mat_vec_q_group_launch<type, 1>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream);
-            }
-            break;
-        case 2: mul_mat_vec_q_group_launch<type, 2>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
-        case 3: mul_mat_vec_q_group_launch<type, 3>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
-        case 4: mul_mat_vec_q_group_launch<type, 4>(args, vy, ncols_x, stride_col_y, warp_size, table_id, stream); break;
+        case 1: mul_mat_vec_q_group_switch_variant<type, 1>(args, vy, ncols_x, stride_col_y, cc, warp_size, variant, stream); break;
+        case 2: mul_mat_vec_q_group_switch_variant<type, 2>(args, vy, ncols_x, stride_col_y, cc, warp_size, variant, stream); break;
+        case 3: mul_mat_vec_q_group_switch_variant<type, 3>(args, vy, ncols_x, stride_col_y, cc, warp_size, variant, stream); break;
+        case 4: mul_mat_vec_q_group_switch_variant<type, 4>(args, vy, ncols_x, stride_col_y, cc, warp_size, variant, stream); break;
         default: GGML_ABORT("fatal error");
     }
 }
