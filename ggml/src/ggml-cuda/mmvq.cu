@@ -117,18 +117,22 @@ enum mmvq_parameter_table_id {
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+#if defined(GGML_USE_HIP)
 #if defined(RDNA4)
     return MMVQ_PARAMETERS_RDNA4;
 #elif defined(RDNA3_0)
     return MMVQ_PARAMETERS_RDNA3_0;
 #elif defined(RDNA1)
     return MMVQ_PARAMETERS_RDNA1;
-#elif defined(RDNA2)
+#elif defined(RDNA2) || defined(__gfx10_3_generic__)
     return MMVQ_PARAMETERS_RDNA2;
 #elif defined(RDNA3_5) || defined(RDNA4_M)
     return MMVQ_PARAMETERS_RDNA3_5;
-#elif defined(GCN) || defined(CDNA)
+#elif defined(GCN) || defined(CDNA) || defined(__GFX8__) || defined(__GFX9__)
     return MMVQ_PARAMETERS_GCN;
+#else
+    return MMVQ_PARAMETERS_RDNA1;
+#endif
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA && __CUDA_ARCH__ < GGML_CUDA_CC_AMPERE
     return MMVQ_PARAMETERS_TURING;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_GB10
