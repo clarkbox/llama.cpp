@@ -637,6 +637,13 @@ static __global__ void mul_mat_vec_q(
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+#ifdef RDNA4
+    // On RDNA4 two-row blocks with odd nrows_dst, clamp the out-of-bounds second row offset back to row0 so vx and vgate stay in bounds without adding a branch inside the K loop.
+    static_assert(rows_per_cuda_block <= 2, "bad rows_per_cuda_block");
+    const uint32_t stride_row_x_i = (rows_per_cuda_block > 1 && uint32_t(row0 + 1) >= nrows_dst) ? 0u : stride_row_x;
+#else
+    const uint32_t stride_row_x_i = stride_row_x;
+#endif // RDNA4
 
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
@@ -669,11 +676,11 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
                 tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x) + kbx, kqs);
+                    vx, &y[j*stride_col_y + kby], (is_group ? row_offset[i] : kbx_offset + i*stride_row_x_i) + kbx, kqs);
                 if constexpr (has_fusion && !config.small_k) {
                     if (use_gate) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
                     }
                 }
             }
@@ -691,7 +698,7 @@ static __global__ void mul_mat_vec_q(
 #pragma unroll
                     for (int i = 0; i < rows_per_cuda_block; ++i) {
                         tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                            vgate, &y[j*stride_col_y + kby], kbx_offset + i*stride_row_x_i + kbx, kqs);
                     }
                 }
             }
@@ -1111,7 +1118,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const bool has_fusion = mmvq_has_fusion(fusion);
     GGML_ASSERT((ncols_dst == 1 || !has_fusion) && "fusion only supported for ncols_dst=1");
 
-    const int  variant       = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), has_ids);
+    const int  variant       = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), nrows_x, has_ids);
     const bool shared_expert = ncols_dst == 1 && fusion.shared_up != nullptr;
 
     const mmvq_args args = {
@@ -1369,7 +1376,11 @@ static void mul_mat_vec_q_group_switch_ncols_dst(
     const int device    = ggml_cuda_get_device();
     const int cc        = ggml_cuda_info().devices[device].cc;
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
-    const int variant   = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), /*has_ids =*/ false);
+    int nrows_x = 0;
+    for (int m = 0; m < args.n; ++m) {
+        nrows_x += args.stride_col_dst[m];
+    }
+    const int variant   = ggml_cuda_mmvq_select_variant(type, ncols_dst, cc, mmvq_iters_1warp<type>(ncols_x, warp_size), nrows_x, /*has_ids =*/ false);
 
     static_assert(MMVQ_MAX_GROUP_BATCH_SIZE <= 4, "the switch below handles 1 to 4 src1 columns");
     switch (ncols_dst) {

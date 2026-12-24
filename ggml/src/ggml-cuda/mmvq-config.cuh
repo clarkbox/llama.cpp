@@ -147,12 +147,15 @@ static inline __host__ int ggml_cuda_mmvq_select_variant_default(ggml_type type,
     return v1.small_k && iters_1warp <= v1.nwarps && !ggml_cuda_mmvq_small_k_is_slow(type, cc) ? 1 : 0;
 }
 
-static inline __host__ int ggml_cuda_mmvq_select_variant(ggml_type type, int ncols_dst, int cc, int iters_1warp, bool has_ids) {
+static inline __host__ int ggml_cuda_mmvq_select_variant(ggml_type type, int ncols_dst, int cc, int iters_1warp, int nrows_x, bool has_ids) {
 #if defined(GGML_USE_MUSA)
-    GGML_UNUSED(has_ids);
+    GGML_UNUSED_VARS(nrows_x, has_ids);
 #elif defined(GGML_USE_HIP)
-    GGML_UNUSED(has_ids);
+    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
+        return ggml_cuda_mmvq_select_variant_rdna4(type, ncols_dst, iters_1warp, nrows_x, has_ids);
+    }
 #else
+    GGML_UNUSED(nrows_x);
     if (ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
         return ggml_cuda_mmvq_select_variant_gb10(type, ncols_dst, iters_1warp, has_ids);
     }
