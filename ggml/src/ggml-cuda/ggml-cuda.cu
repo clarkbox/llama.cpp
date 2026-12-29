@@ -186,6 +186,44 @@ static void * ggml_cuda_host_malloc(size_t size) {
     return ptr;
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_host_is_pinned(const void * ptr) {
+    cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return attr.type == cudaMemoryTypeHost;
+}
+
+bool ggml_backend_cuda_context::upload_staged(char * dst, const char * src, size_t size) {
+    constexpr size_t chunk_size = 1024 * 1024;
+
+    if (staged_host_buf == nullptr) {
+        staged_host_buf = (char *) ggml_cuda_host_malloc(2 * chunk_size);
+        if (staged_host_buf == nullptr) {
+            return false;
+        }
+        for (cudaEvent_t & event : staged_events) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+    }
+
+    for (size_t offs = 0; offs < size; offs += chunk_size) {
+        const size_t nbytes = std::min(chunk_size, size - offs);
+        char * host = staged_host_buf + staged_slot*chunk_size;
+
+        // the DMA that last read this half of the buffer must be done before it is overwritten
+        CUDA_CHECK(cudaEventSynchronize(staged_events[staged_slot]));
+        memcpy(host, src + offs, nbytes);
+        CUDA_CHECK(cudaMemcpyAsync(dst + offs, host, nbytes, cudaMemcpyHostToDevice, stream()));
+        CUDA_CHECK(cudaEventRecord(staged_events[staged_slot], stream()));
+        staged_slot = 1 - staged_slot;
+    }
+    return true;
+}
+#endif // GGML_USE_HIP
+
 static bool ggml_cuda_register_host_enabled() {
 #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     const int def = 1;
@@ -1036,6 +1074,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+#ifdef GGML_USE_HIP
+    for (cudaEvent_t event : staged_events) {
+        if (event != nullptr) {
+            CUDA_CHECK(cudaEventSynchronize(event));
+            CUDA_CHECK(cudaEventDestroy(event));
+        }
+    }
+    if (staged_host_buf != nullptr) {
+        CUDA_CHECK(cudaFreeHost(staged_host_buf));
+    }
+#endif // GGML_USE_HIP
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2392,6 +2441,15 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+#ifdef GGML_USE_HIP
+    // hipMemcpyAsync() pins pageable sources above 64 KiB, writeback of a pinned file mapping then evicts the GPU queues
+    if (size > 64 * 1024 && !ggml_cuda_host_is_pinned(data)) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        if (cuda_ctx->upload_staged((char *) tensor->data + offset, (const char *) data, size)) {
+            return;
+        }
+    }
+#endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 

@@ -185,6 +185,13 @@ struct ggml_backend_cuda_context {
     int device;
     std::string name;
     cudaEvent_t copy_event = nullptr;
+#ifdef GGML_USE_HIP
+    char *      staged_host_buf  = nullptr;
+    cudaEvent_t staged_events[2] = {};
+    int         staged_slot      = 0;
+
+    bool upload_staged(char * dst, const char * src, size_t size);
+#endif // GGML_USE_HIP
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
