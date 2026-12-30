@@ -3446,6 +3446,45 @@ void llm_graph_context::build_attn_gather_file_kv(ggml_tensor *& k, ggml_tensor 
     kv_rows = nullptr;
 }
 
+// a Meta device (-sm tensor) has no registry, check the host buffer type its devices share
+static bool dev_is_rocm(ggml_backend_dev_t dev) {
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (reg) {
+        return strcmp(ggml_backend_reg_name(reg), "ROCm") == 0;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+    return buft && strcmp(ggml_backend_buft_name(buft), "ROCm_Host") == 0;
+}
+
+// copy file-backed K/V to host memory on ROCm, the upload stalls when HIP pins dirty MAP_SHARED pages
+void llm_graph_context::build_attn_copy_file_kv(ggml_tensor *& k, ggml_tensor *& v, int il) const {
+    if (cparams.kv_offload_dir.empty() || !cparams.offload_kqv || !llama_kv_cache::tensor_in_file(k) ||
+            !dev_is_rocm(model.dev_layer(il))) {
+        return;
+    }
+
+    auto copy = [&](ggml_tensor * t) {
+        // copy a transposed V in the permuted order, so that each head stays contiguous
+        const bool trans = t->nb[1] > t->nb[2];
+        ggml_tensor * res = ggml_cont(ctx0, trans ? ggml_permute(ctx0, t, 0, 2, 1, 3) : t);
+        ggml_format_name(res, "%s (host)", t->name);
+        ggml_backend_sched_set_tensor_backend(sched, res, backend_cpu);
+        return trans ? ggml_permute(ctx0, res, 0, 2, 1, 3) : res;
+    };
+
+    // MLA: V is a view of K
+    const ggml_tensor * k_base = k->view_src ? k->view_src : k;
+    const ggml_tensor * v_base = v->view_src ? v->view_src : v;
+    const bool v_in_k = v_base == k_base && v->type == k->type && v->nb[2] == k->nb[2] && v->nb[3] == k->nb[3] &&
+                        v->view_offs >= k->view_offs && (v->view_offs - k->view_offs) < (size_t) k->nb[2];
+
+    ggml_tensor * kc = copy(k);
+    v = v_in_k
+        ? ggml_view_4d(ctx0, kc, v->ne[0], v->ne[1], v->ne[2], v->ne[3], kc->nb[1], kc->nb[2], kc->nb[3], v->view_offs - k->view_offs)
+        : copy(v);
+    k = kc;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3477,6 +3516,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     if (use_flash_attn && !v_trans) {
         build_attn_gather_file_kv(k, v, kv_rows);
     }
+    build_attn_copy_file_kv(k, v, il);
 
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
